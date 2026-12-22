@@ -46,7 +46,7 @@ Segmentation models are detected automatically too.
 | `--batch-size N` | Maximum number of streams per inference call (default 1). Above 1 the ONNX gets a dynamic batch dimension. |
 | `--static-batch` | Fixed batch of `--batch-size` instead of a dynamic one. Needed for keypoint models with batch > 1 on DeepStream 7.0. |
 | `--threshold 0.5` | Detection threshold. |
-| `--class-names FILE` | Class names, one per line. Overrides a checkpoint's names. |
+| `--class-names FILE` | Class names, one per line in class ID order, without blank lines. Overrides a checkpoint's names. |
 | `--precision fp32\|fp16` | TensorRT precision (default FP32). FP16 needs TensorRT 10 (DeepStream 7.1 or later), see [FP16](#fp16). `--calibration-images IMG ...` measures the FP16 ranges on your frames instead of synthetic ones; `--no-fp16-fix` builds plain FP16 (to compare). |
 | `--parser-lib PATH` | Detection: use an already built parser library instead of shipping its source. |
 
@@ -80,7 +80,7 @@ TensorRT refuses the FP16 flag on a strongly typed network, so the config has `n
 ## What's in a bundle
 
 ```
-<model>_<W>x<H>.onnx       the model, preprocessing built in
+<model>_<W>x<H>_<precision>_<hash>.onnx   the model, preprocessing built in
 labels.txt                 one class name per output slot
 config_infer_rfdetr.txt    nvinfer config (paths relative to the bundle)
 parser/                    detection, segmentation: C++ source + Makefile of the nvinfer parser -> libnvds_rfdetr.so
@@ -90,11 +90,13 @@ README.txt                 how to build it and the exact pipeline to run it
 
 No TensorRT engine is included: engines only work on the GPU and TensorRT version that built them. nvinfer builds one from the ONNX on the first run (this takes a few minutes) and caches it next to the ONNX.
 
+nvinfer names that engine after the ONNX file and reuses it as long as the shapes fit, even for different weights. The hash in the ONNX name changes with the model, so an updated bundle always gets its own engine, also when you copy it over an older one. Rebuilding into the same folder removes the ONNX and engines it replaces.
+
 **Detection** uses nvinfer's standard custom parser interface, so the output is normal `NvDsObjectMeta` that trackers, analytics and `nvdsosd` understand.
 
 **Segmentation** uses nvinfer's instance-segmentation interface (`network-type=3`, `output-instance-mask=1`), with the same parser library. Each object gets standard `NvDsObjectMeta` plus a mask in `mask_params`: the probability per pixel, covering the object's box at frame resolution (DeepStream's convention). `segmentation-threshold=0.5` makes a pixel part of the object exactly when RF-DETR's mask logit is > 0, as in `predict()`. `nvdsosd display-mask=1` draws them. Because DeepStream's masks cover the box, any part of a mask that lies outside its box is dropped. That's usually a thin border; `scripts/check_segmentation_local.py` reports how much.
 
-**Keypoints:** nvinfer can't return keypoints from a parser, so it passes the raw output tensors on, and `libnvds_rfdetr_pose.so` decodes them inside NVIDIA's `nvdsvideotemplate` element. It attaches standard `NvDsObjectMeta` per person, the keypoints as object user meta (the struct is in `pose/nvds_rfdetr_keypoints_meta.h`), and skeleton display meta for `nvdsosd`.
+**Keypoints:** nvinfer can't return keypoints from a parser, so it passes the raw output tensors on, and `libnvds_rfdetr_pose.so` decodes them inside NVIDIA's `nvdsvideotemplate` element. It attaches standard `NvDsObjectMeta` per person, the keypoints as object user meta (the struct is in `pose/nvds_rfdetr_keypoints_meta.h`), and skeleton display meta for `nvdsosd`. Classes with 17 keypoints get the COCO skeleton; for other layouts, set the lines to draw with the `skeleton` property (see the bundle's README.txt).
 
 ## Running it
 
@@ -171,7 +173,7 @@ Rough pipeline speed on an RTX 4060 (`deepstream-app`, one 720p stream): Nano ~1
 
 ## Development
 
-`pytest` runs the test suite in a few seconds, without DeepStream or a GPU (`pip install -e ".[dev]"`; the parser tests also need a C++ compiler). It uses small synthetic ONNX models with RF-DETR's interface and covers the reference decoder (against rfdetr's own), the preprocessing built into the ONNX (against `predict()`'s), bundle generation and the nvinfer config, the C++ parser (compiled with a stand-in for DeepStream's header, against the reference), the video colour conversion, and the FP16 conversion (LayerNorm scaling, range checks, strongly typed ONNX).
+`pytest` runs the test suite in a few seconds, without DeepStream or a GPU (`pip install -e ".[dev]"`; the parser tests also need a C++ compiler). It uses small synthetic ONNX models with RF-DETR's interface and covers the reference decoder (against rfdetr's own), the preprocessing built into the ONNX (against `predict()`'s), bundle generation and the nvinfer config, the C++ parsers for boxes and masks (compiled with a stand-in for DeepStream's header, against the reference), the video colour conversion, and the FP16 conversion (LayerNorm scaling, range checks, strongly typed ONNX).
 
 `scripts/test_deepstream_version.py --tag ds9.2 --image <DeepStream image>` builds the libraries in a DeepStream container, runs detection and keypoint pipelines, and compares every frame with RF-DETR in Python. Results per version are in [`results/`](results/). The other scripts in `scripts/` are the individual checks and diagnostics it uses. To run a single bundle, `scripts/ds_run.py --image <DeepStream image> --bundle DIR --name RUN` runs it through `deepstream-app` (KITTI output, steady-state FPS); `scripts/parity_deepstream.py` then compares that output with the Python reference.
 

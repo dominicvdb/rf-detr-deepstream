@@ -16,7 +16,7 @@
 //   trace-alpha:<float>          keypoint-uncertainty score fusion (default 0.2, as rfdetr; 0 disables)
 //   keypoints-per-class:<a,b,..> keypoint schema, one count per logits slot (default 0,17)
 //   labels:<a;b;..>              class name per logits slot (default background;person)
-//   skeleton:<i-j;k-l;..>        keypoint pairs to draw (default COCO 17-keypoint skeleton)
+//   skeleton:<i-j;k-l;..>        keypoint pairs to draw (default: COCO for classes with 17 keypoints, else none)
 //   keypoint-threshold:<float>   minimum keypoint confidence to draw (default 0.5)
 //   draw:<0|1>                   add display meta (default 1)
 //   gie-id:<int>                 gie-unique-id of the nvinfer whose tensors to decode (default 1)
@@ -142,7 +142,8 @@ class RfdetrPose : public DSCustomLibraryBase {
   unsigned int gieId_ = 1;
   std::vector<unsigned int> keypointsPerClass_ = {0, 17};
   std::vector<std::string> labels_ = {"background", "person"};
-  std::vector<std::pair<int, int>> skeleton_ = kCocoSkeleton;
+  std::vector<std::pair<int, int>> skeleton_;  // as configured; see hasSkeleton_
+  bool hasSkeleton_ = false;                   // false: COCO skeleton for classes with 17 keypoints
   std::string dumpDir_;
   NvDsMetaType keypointsMetaType_ = NVDS_INVALID_META;
   bool warnedMissing_ = false;
@@ -172,6 +173,7 @@ bool RfdetrPose::SetProperty(Property& prop) {
     } else if (prop.key == "labels") {
       labels_ = split(prop.value, ';');
     } else if (prop.key == "skeleton") {
+      hasSkeleton_ = true;
       skeleton_.clear();
       for (const auto& pair : split(prop.value, ';')) {
         const auto ij = split(pair, '-');
@@ -398,7 +400,10 @@ void RfdetrPose::attachFrame(NvDsBatchMeta* batchMeta, NvDsFrameMeta* frameMeta,
       return j >= 0 && static_cast<size_t>(j) < det.kx.size() && det.kc[j] >= keypointThreshold_ &&
              det.kx[j] >= 0.0f && det.kx[j] < frameW && det.ky[j] >= 0.0f && det.ky[j] < frameH;
     };
-    for (const auto& [a, b] : skeleton_) {
+    // The COCO pairs only mean something for COCO's 17 keypoints.
+    static const std::vector<std::pair<int, int>> kNoSkeleton;
+    const auto& skeleton = hasSkeleton_ ? skeleton_ : det.kx.size() == 17 ? kCocoSkeleton : kNoSkeleton;
+    for (const auto& [a, b] : skeleton) {
       if (!visible(a) || !visible(b)) continue;
       NvDsDisplayMeta* dm = displayMeta();
       NvOSD_LineParams& line = dm->line_params[dm->num_lines++];

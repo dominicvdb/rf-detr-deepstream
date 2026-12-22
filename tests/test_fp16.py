@@ -117,21 +117,22 @@ def _fp16_bundle(tmp_path, fix, **kw):
 def test_fp16_bundle_is_strongly_typed(tmp_path):
     out, p = _fp16_bundle(tmp_path, fix=True)
     assert p["network-mode"] == "0" and p["strongly-typed"] == "1"
-    assert p["model-engine-file"] == "m_64x48.onnx_b1_gpu0_fp32.engine"
-    model = onnx.load(str(out / "m_64x48.onnx"))
+    name = p["onnx-file"]
+    assert name.startswith("m_64x48_fp16_") and p["model-engine-file"] == f"{name}_b1_gpu0_fp32.engine"
+    model = onnx.load(str(out / name))
     io = [v.type.tensor_type.elem_type for v in [*model.graph.input, *model.graph.output]]
     assert io == [TensorProto.FLOAT] * 3                                   # parser input/outputs unchanged
     assert {t.data_type for t in model.graph.initializer if not t.name.startswith("pre_")} >= {TensorProto.FLOAT16}
     init = {t.name: t.data_type for t in model.graph.initializer}
     assert init["pre_mean"] == init["pre_std"] == TensorProto.FLOAT       # preprocessing stays FP32
     readme = (out / "README.txt").read_text()
-    assert "--stronglyTyped" in readme and "--saveEngine=m_64x48.onnx_b1_gpu0_fp32.engine" in readme
+    assert "--stronglyTyped" in readme and f"--saveEngine={name}_b1_gpu0_fp32.engine" in readme
 
     fp32_ref = build_bundle(model=str(tmp_path / "m.onnx"), output_dir=tmp_path / "ref", frame_size=(64, 48),
                             coco=True, log=lambda *_: None)
     x = np.random.default_rng(0).uniform(0, 255, (1, 3, 48, 64)).astype(np.float32)
-    a = ort.InferenceSession(str(fp32_ref / "m_64x48.onnx"), providers=["CPUExecutionProvider"]).run(None, {"image": x})
-    b = ort.InferenceSession(str(out / "m_64x48.onnx"), providers=["CPUExecutionProvider"]).run(None, {"image": x})
+    a = ort.InferenceSession(str(next(fp32_ref.glob("*.onnx"))), providers=["CPUExecutionProvider"]).run(None, {"image": x})
+    b = ort.InferenceSession(str(out / name), providers=["CPUExecutionProvider"]).run(None, {"image": x})
     for u, v in zip(a, b):
         np.testing.assert_allclose(v, u, atol=2e-2, rtol=1e-2)            # FP16 rounding only
 
@@ -140,7 +141,7 @@ def test_fp16_readme_has_shapes_for_dynamic_batch(tmp_path):
     out, p = _fp16_bundle(tmp_path, fix=True, batch="batch")
     readme = (out / "README.txt").read_text()
     assert "--minShapes=image:1x3x48x64 --optShapes=image:4x3x48x64 --maxShapes=image:4x3x48x64" in readme
-    assert p["model-engine-file"] == "m_64x48.onnx_b4_gpu0_fp32.engine"
+    assert p["model-engine-file"] == f"{p['onnx-file']}_b4_gpu0_fp32.engine"
 
 
 def test_plain_fp16_bundle(tmp_path):

@@ -1,7 +1,7 @@
 """Build a DeepStream bundle from an RF-DETR detection, segmentation or keypoint model.
 
 A bundle is a self-contained folder:
-    <name>.onnx               the model (with preprocessing built in when a frame size is given)
+    <name>_<precision>_<hash>.onnx  the model (with preprocessing built in when a frame size is given)
     labels.txt                one line per logits slot
     config_infer_rfdetr.txt   nvinfer config
     parser/ or pose/          C++ source + Makefile; build once per platform with `make -C parser` (or pose)
@@ -18,6 +18,7 @@ or an ONNX export.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import tempfile
@@ -81,7 +82,8 @@ class OnnxInterface:
     outputs: dict[str, list[int]]     # name -> shape
 
 
-def read_onnx_interface(path: Path) -> OnnxInterface:
+def _declared_interface(path: Path) -> OnnxInterface:
+    """Input and outputs as the ONNX declares them; a dimension can be a name instead of a number."""
     graph = onnx.load(str(path), load_external_data=False).graph
 
     def shape(value_info):
@@ -89,6 +91,31 @@ def read_onnx_interface(path: Path) -> OnnxInterface:
 
     inp = graph.input[0]
     return OnnxInterface(inp.name, shape(inp), {o.name: shape(o) for o in graph.output})
+
+
+def _has_symbolic_outputs(iface: OnnxInterface) -> bool:
+    """rfdetr's dynamic-batch export names output dimensions ('Concatdets_dim_1', ...) although only the batch varies."""
+    return any(not shape or any(isinstance(d, str) for d in shape[1:]) for shape in iface.outputs.values())
+
+
+def read_onnx_interface(path: Path) -> OnnxInterface:
+    """Input and outputs, with every output dimension except the batch as a number. Where the ONNX only has names
+    for them, the model runs once to measure them."""
+    iface = _declared_interface(path)
+    static_input = bool(iface.input_shape) and all(isinstance(d, int) and d > 0 for d in iface.input_shape[1:])
+    if not static_input or not _has_symbolic_outputs(iface):
+        return iface
+
+    import numpy as np
+    import onnxruntime as ort
+
+    batch = iface.input_shape[0]
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    names = [o.name for o in session.get_outputs()]
+    zeros = np.zeros([batch if isinstance(batch, int) else 1, *iface.input_shape[1:]], dtype=np.float32)
+    results = session.run(names, {iface.input_name: zeros})
+    iface.outputs = {name: [batch or "batch", *value.shape[1:]] for name, value in zip(names, results)}
+    return iface
 
 
 def check_onnx(iface: OnnxInterface) -> tuple[str, int]:
@@ -140,8 +167,20 @@ def layout_from_rfdetr(model, num_slots: int, task: str) -> ClassLayout:
     return ClassLayout(names, background)
 
 
+def read_class_names(path: Path) -> list[str]:
+    """One name per line. A name's line number is its class ID, so a blank line between names is an error: skipping it
+    would shift every label after it."""
+    names = [line.strip() for line in Path(path).read_text().rstrip().splitlines()]
+    blank = [i for i, name in enumerate(names) if not name]
+    if blank:
+        raise BundleError(f"{path}: line {blank[0] + 1} is blank. Each line names one class, in class ID order. Remove "
+                          f"the line if it isn't a class, or write a placeholder (e.g. unused_{blank[0]}) if class ID "
+                          f"{blank[0]} isn't used.")
+    return names
+
+
 def layout_from_names_file(path: Path, num_slots: int) -> ClassLayout:
-    names = [line.strip() for line in Path(path).read_text().splitlines() if line.strip()]
+    names = read_class_names(path)
     if len(names) == num_slots:
         return ClassLayout(names, None)
     if len(names) == num_slots - 1:
@@ -161,7 +200,7 @@ def keypoint_layout_for_onnx(num_slots: int, keypoints_per_class: list[int] | No
     if len(schema) != num_slots:
         raise BundleError(f"--keypoints-per-class has {len(schema)} entries, the model has {num_slots} class slots.")
     if class_names_file:
-        names = [line.strip() for line in Path(class_names_file).read_text().splitlines() if line.strip()]
+        names = read_class_names(class_names_file)
         if len(names) != num_slots:
             raise BundleError(f"{class_names_file} must have one name per class slot ({num_slots}).")
     elif schema == COCO_KEYPOINT_SCHEMA:
@@ -231,30 +270,37 @@ def export_onnx(rf_model, out_path: Path, batch_size: int = 1, static_batch: boo
         if not exported:
             raise BundleError("rfdetr export produced no .onnx file.")
         shutil.move(str(exported[0]), out_path)
-    if not static_batch:
-        _static_output_dims(out_path)
 
 
-def _static_output_dims(path: Path) -> None:
-    """A dynamic-batch export leaves every output dim symbolic ('Concatdets_dim_1', ...). Only the batch varies:
-    run once with batch 1 and write the other dims back as numbers."""
-    import numpy as np
-    import onnxruntime as ort
-
-    model = onnx.load(str(path))
-    inp = model.graph.input[0]
-    batch_dim = inp.type.tensor_type.shape.dim[0].dim_param or "batch"
-    shape = [1] + [d.dim_value for d in inp.type.tensor_type.shape.dim[1:]]
-    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-    results = session.run(None, {inp.name: np.zeros(shape, dtype=np.float32)})
-    for out, value in zip(model.graph.output, results):
+def _write_output_shapes(onnx_in: Path, onnx_out: Path, shapes: dict[str, list]) -> None:
+    """Declare the given output shapes in the ONNX. A string is a symbolic dimension (the batch)."""
+    model = onnx.load(str(onnx_in))
+    for out in model.graph.output:
         dims = out.type.tensor_type.shape.dim
-        for i, size in enumerate(value.shape):
-            if i == 0:
-                dims[i].dim_param = batch_dim
+        del dims[:]
+        for size in shapes[out.name]:
+            if isinstance(size, str):
+                dims.add().dim_param = size
             else:
-                dims[i].dim_value = size
-    onnx.save(model, str(path))
+                dims.add().dim_value = size
+    onnx.save(model, str(onnx_out))
+
+
+def _publish_onnx(built: Path, output_dir: Path, base: str, precision: str, log) -> Path:
+    """Move the finished ONNX into the bundle as <base>_<precision>_<hash of its content>.onnx.
+
+    nvinfer names the engine it builds after the ONNX file and reuses any engine with that name whose shapes fit. With
+    a fixed file name, new weights or another precision would silently run on the old engine; with the hash they get
+    their own. Models this build replaces are removed with their engines; an identical rebuild keeps its engine."""
+    digest = hashlib.sha256(built.read_bytes()).hexdigest()[:8]
+    target = output_dir / f"{base}_{precision}_{digest}.onnx"
+    ours = re.compile(re.escape(base) + r"_fp(?:16|32)_[0-9a-f]{8}\.onnx(?:_b\d+_gpu\d+_fp(?:16|32)\.engine)?")
+    for old in sorted(output_dir.iterdir()):
+        if ours.fullmatch(old.name) and not old.name.startswith(target.name):
+            old.unlink()
+            log(f"Removed {old.name} (from an earlier build).")
+    shutil.move(str(built), target)
+    return target
 
 
 def _copy_package_dir(subdir: str, files: tuple[str, ...], dest: Path) -> None:
@@ -299,7 +345,8 @@ def build_bundle(
         base_onnx = Path(model)
         if not base_onnx.exists():
             raise BundleError(f"{base_onnx} does not exist.")
-        task, num_slots = check_onnx(read_onnx_interface(base_onnx))
+        iface = read_onnx_interface(base_onnx)
+        task, num_slots = check_onnx(iface)
         if task == "keypoints":
             layout = keypoint_layout_for_onnx(num_slots, keypoints_per_class, class_names_file)
         elif coco:
@@ -320,12 +367,12 @@ def build_bundle(
         base_onnx = exported_here = output_dir / f"{stem}_export.onnx"
         log(f"Exporting to ONNX ({f'fixed batch {batch_size}' if static_batch else 'dynamic batch'}) ...")
         export_onnx(rf_model, base_onnx, batch_size, static_batch)
-        task, num_slots = check_onnx(read_onnx_interface(base_onnx))
+        iface = read_onnx_interface(base_onnx)
+        task, num_slots = check_onnx(iface)
         layout = layout_from_rfdetr(rf_model, num_slots, task)
         if class_names_file and task != "keypoints":
             layout = layout_from_names_file(class_names_file, num_slots)
 
-    iface = read_onnx_interface(base_onnx)
     onnx_batch, channels, model_h, model_w = iface.input_shape
     # nvinfer feeds 3-channel RGB frames.
     if channels != 3:
@@ -370,23 +417,26 @@ def build_bundle(
             if plan.keep_fp32:
                 log(f"{len(plan.keep_fp32)} LayerNorm(s) stay in FP32 (no scale keeps their small values precise in "
                     f"FP16): {', '.join(plan.keep_fp32)}")
+        built = Path(tmp) / "bundle.onnx"
+        base = stem
         if frame_size:
             frame_w, frame_h = frame_size
-            bundle_onnx = output_dir / f"{stem}_{frame_w}x{frame_h}.onnx"
-            add_preprocessing(source, bundle_onnx, frame_height=frame_h, frame_width=frame_w, mean=mean, std=std)
+            base = f"{stem}_{frame_w}x{frame_h}"
+            add_preprocessing(source, built, frame_height=frame_h, frame_width=frame_w, mean=mean, std=std)
             log(f"Preprocessing built into the ONNX for {frame_w}x{frame_h} frames.")
         else:
-            bundle_onnx = output_dir / f"{stem}.onnx"
-            if source.resolve() != bundle_onnx.resolve():
-                shutil.copyfile(source, bundle_onnx)
+            shutil.copyfile(source, built)
             log("WARNING: no --frame-size given, so nvinfer approximates the preprocessing. Expect noticeably "
                 "different detections than predict() (measured: 90% match, box IoU 0.87). Use --frame-size.")
+        if _has_symbolic_outputs(_declared_interface(built)):
+            _write_output_shapes(built, built, iface.outputs)
         strongly_typed = precision == "fp16" and fp16_fix
         if strongly_typed:
             keep_names = (r"^pre_",) + tuple(f"^{re.escape(n)}$" for n in plan.keep_fp32)
-            convert_to_fp16(bundle_onnx, bundle_onnx, keep_fp32_ops=(), keep_fp32_names=keep_names)
+            convert_to_fp16(built, built, keep_fp32_ops=(), keep_fp32_names=keep_names)
             log("FP16: ONNX converted to FP16 for a strongly typed TensorRT build (only the preprocessing"
                 f"{' and the LayerNorms above' if plan.keep_fp32 else ''} in FP32).")
+        bundle_onnx = _publish_onnx(built, output_dir, base, "fp16" if strongly_typed else "fp32", log)
     if exported_here is not None and exported_here.exists():
         exported_here.unlink()
 
@@ -463,7 +513,7 @@ def _pose_props(layout: ClassLayout, threshold: float) -> list[str]:
         f"keypoints-per-class:{','.join(str(n) for n in layout.keypoints_per_class)}",
         f"labels:{';'.join(layout.names)}",
     ]
-    if max(layout.keypoints_per_class) == 17:
+    if {n for n in layout.keypoints_per_class if n} == {17}:
         props.append(f"skeleton:{COCO_SKELETON}")
     return props
 
@@ -475,7 +525,8 @@ _ENCODE_NOTE = """   Keep the explicit format=I420 before nvv4l2h264enc (as deep
 
 _ENGINE_NOTE = """nvinfer builds a TensorRT engine from the ONNX on first run (this takes a while) and caches it next to it
 as {onnx}_b{batch}_gpu0_<precision>.engine. Engines only work on the GPU and TensorRT version that built them,
-so never copy them between machines."""
+so never copy them between machines. The hash in the ONNX name changes with the model, so a rebuilt bundle never
+runs on an old engine; after updating a bundle, .onnx and .engine files the config no longer names can be deleted."""
 
 _BATCH_NOTE = """   Batch size {batch}: up to {batch} streams per inference call. {batch_kind}
    Keep num-extra-surfaces on the decoders: when a batch isn't full (fewer streams than batch-size, or a stream that
@@ -610,6 +661,8 @@ TF32 (the TensorRT default on Ampere and newer) noticeably changes the keypoint-
    {mux}
 {_ENCODE_NOTE}{batch_note}
 
+Skeleton lines: skeleton:<i-j;k-l;...> lists the keypoint pairs to connect (0-based). Without it, classes with 17
+keypoints get the COCO skeleton and other classes only their points.
 Other customlib-props: keypoint-threshold:<float> (minimum confidence to draw a keypoint, default 0.5),
 draw:0 (no display meta), gie-id:<int> (default 1), dump-dir:<path> (one text file per frame).
 """)

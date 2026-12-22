@@ -102,7 +102,7 @@ def main() -> int:
         cfg = cfg.replace("[property]\n", "[property]\ndump-input-tensor=1\n", 1)
         cfg_path.write_text(cfg)
     onnx_name = re.search(r"^onnx-file=(.+)$", cfg, re.M).group(1)
-    m = re.search(r"_(\d+)x(\d+)\.onnx$", onnx_name)
+    m = re.search(r"_(\d+)x(\d+)(?:_fp(?:16|32)_[0-9a-f]{8})?\.onnx$", onnx_name)
     if not m:
         raise SystemExit("bundle has no --frame-size; this helper expects one (nvstreammux size = frame size)")
     width, height = int(m.group(1)), int(m.group(2))

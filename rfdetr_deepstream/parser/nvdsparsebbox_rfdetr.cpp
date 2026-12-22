@@ -54,6 +54,29 @@ float sigmoid(float x) {
   return 1.0f / (1.0f + std::exp(-x));
 }
 
+// Mask logits -> probabilities, in place: up to a million per frame, so written for the compiler to vectorise (see
+// CXXFLAGS in the Makefile). Within 2e-6 of sigmoid(), and > 0.5 exactly when the logit is > 0. NaN -> about 0.
+void maskSigmoid(float* v, unsigned int n) {
+  constexpr float kAboveHalf = 0.50000006f;  // the next float after 0.5
+  for (unsigned int i = 0; i < n; ++i) {
+    const float x = v[i];
+    const float absX = std::fabs(x);
+    const float a = absX < 80.0f ? absX : 80.0f;
+    // exp(a) = 2^k * exp(f), with 0 <= f < ln 2: a Taylor polynomial for exp(f), the exponent bits for 2^k.
+    const float t = a * 1.44269504f;  // 1 / ln 2
+    const int k = static_cast<int>(t);
+    const float f = (t - static_cast<float>(k)) * 0.693147181f;
+    const float expF =
+        1.0f + f * (1.0f + f * (0.5f + f * (1.0f / 6 + f * (1.0f / 24 + f * (1.0f / 120 + f * (1.0f / 720))))));
+    const int bits = (k + 127) << 23;
+    float pow2;
+    std::memcpy(&pow2, &bits, sizeof(pow2));
+    const float e = expF * pow2;
+    const float p = e / (1.0f + e);  // sigmoid(|x|), >= 0.5
+    v[i] = x > 0.0f ? (p > kAboveHalf ? p : kAboveHalf) : 1.0f - p;
+  }
+}
+
 // Finds and validates "dets" and "labels". Returns false (after printing why) if they don't fit.
 bool getBoxAndLogitLayers(const std::vector<NvDsInferLayerInfo>& outputLayersInfo,
                           const NvDsInferParseDetectionParams& detectionParams, const float*& boxes,
@@ -274,12 +297,14 @@ extern "C" bool NvDsInferParseRfdetrSeg(std::vector<NvDsInferLayerInfo> const& o
     for (unsigned int r = 0; r < h; ++r) {
       const float* row0 = m + static_cast<size_t>(ay.i0[r]) * maskW;
       const float* row1 = m + static_cast<size_t>(ay.i1[r]) * maskW;
+      float* dst = out + static_cast<size_t>(r) * w;
       for (unsigned int c = 0; c < w; ++c) {
         // Same summation order as PyTorch's CPU kernel and reference.py::upsample_mask_logits.
         const float top = ax.l0[c] * row0[ax.i0[c]] + ax.l1[c] * row0[ax.i1[c]];
         const float bottom = ax.l0[c] * row1[ax.i0[c]] + ax.l1[c] * row1[ax.i1[c]];
-        out[static_cast<size_t>(r) * w + c] = sigmoid(ay.l0[r] * top + ay.l1[r] * bottom);
+        dst[c] = ay.l0[r] * top + ay.l1[r] * bottom;
       }
+      maskSigmoid(dst, w);
     }
     obj.mask = out;
     obj.mask_width = w;

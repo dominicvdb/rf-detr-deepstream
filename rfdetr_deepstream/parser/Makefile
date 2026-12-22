@@ -8,7 +8,8 @@ CUDA_PATH ?= /usr/local/cuda
 
 CXX      ?= g++
 # NVIDIA's headers are included as system headers: they trigger -Wextra warnings.
-CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -fPIC -isystem $(DS_PATH)/sources/includes -isystem $(CUDA_PATH)/include
+# -O3 and the two -fno flags let the compiler vectorise the mask loops (about 1.5x faster); NaN and infinity still work.
+CXXFLAGS := -std=c++17 -O3 -fno-trapping-math -fno-math-errno -Wall -Wextra -fPIC -isystem $(DS_PATH)/sources/includes -isystem $(CUDA_PATH)/include
 LDFLAGS  := -shared
 
 TARGET := libnvds_rfdetr.so

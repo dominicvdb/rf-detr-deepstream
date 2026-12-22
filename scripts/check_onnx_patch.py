@@ -4,6 +4,9 @@
     python scripts/check_onnx_patch.py
 """
 
+import re
+from pathlib import Path
+
 import cv2
 import numpy as np
 import onnxruntime as ort
@@ -14,7 +17,9 @@ from rfdetr_deepstream.reference import decode, run_onnx
 
 N = 100
 original = ort.InferenceSession("models/nano/rfdetr-nano.onnx", providers=["CPUExecutionProvider"])
-patched = ort.InferenceSession("models/nano_1280x720/rfdetr-nano_1280x720.onnx", providers=["CPUExecutionProvider"])
+bundle = Path("models/nano_1280x720")
+patched_onnx = re.search(r"^onnx-file=(.+)$", (bundle / "config_infer_rfdetr.txt").read_text(), re.M).group(1)
+patched = ort.InferenceSession(str(bundle / patched_onnx), providers=["CPUExecutionProvider"])
 print("patched input:", [(i.name, i.shape) for i in patched.get_inputs()])
 
 cap = cv2.VideoCapture("data/sample_720p.mp4")
