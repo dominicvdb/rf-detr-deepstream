@@ -80,6 +80,11 @@ def copy_bundle(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns("*.engine", "*.so", "*_dump.txt"))
 
 
+def bundle_onnx(bundle: Path) -> Path:
+    """The ONNX the bundle's config uses."""
+    return bundle / re.search(r"^onnx-file=(.+)$", (bundle / "config_infer_rfdetr.txt").read_text(), re.M).group(1)
+
+
 def write_dump_config(bundle: Path) -> str:
     cfg = (bundle / "config_infer_rfdetr.txt").read_text().replace("[property]\n", "[property]\ndump-input-tensor=1\n", 1)
     (bundle / "config_infer_rfdetr_dump.txt").write_text(cfg)
@@ -253,7 +258,7 @@ def main() -> int:
             f"{w}/det_dump/kitti", None))
         run.docker(f"deepstream-app -c {w}/det_dump_app.txt", "det_dump_run", workdir=f"{w}/det_dump")
         dump = out_dir / "ip_tensor_dump.bin"
-        onnx = next((build / "det").glob("*.onnx"))
+        onnx = bundle_onnx(build / "det")
         run.python("same_input_check.py", "--task", "detect", "--bin", str(dump), "--onnx", str(onnx),
                    "--out-dir", str(out_dir / "kitti"), "--labels", str(build / "det/labels.txt"),
                    "--json", str(build / "det_same_input.json"))
@@ -301,7 +306,7 @@ def main() -> int:
                                  f"{w}/kp/pose/libnvds_rfdetr_pose.so", f"{w}/kp_dump/dump", None,
                                  max_frames=KP_DUMP_FRAMES), "kp_dump_run", workdir=f"{w}/kp_dump")
         dump = out_dir / "ip_tensor_dump.bin"
-        onnx = next((build / "kp").glob("*.onnx"))
+        onnx = bundle_onnx(build / "kp")
         run.python("same_input_check.py", "--task", "keypoints", "--bin", str(dump), "--onnx", str(onnx),
                    "--out-dir", str(out_dir / "dump"), "--json", str(build / "kp_same_input.json"))
         dump.unlink(missing_ok=True)
