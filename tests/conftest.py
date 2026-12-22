@@ -21,10 +21,11 @@ def _const(name: str, value) -> onnx.TensorProto:
 
 def make_detr_onnx(path: Path, size: tuple[int, int] = (32, 32), queries: int = 10, classes: int = 3,
                    batch: int | str = 1, keypoints: tuple[int, int] | None = None, masks: bool = False,
-                   seed: int = 0, channels: int = 3) -> Path:
+                   seed: int = 0, channels: int = 3, symbolic_outputs: bool = False) -> Path:
     """An ONNX with RF-DETR's interface: input [N, 3, H, W] -> dets [N, Q, 4], labels [N, Q, C]
     (+ keypoints [N, Q, C*K, D] or masks [N, Q, H/4, W/4]). The outputs are fixed tensors plus a term that depends on
-    the input's mean, so a changed input is visible in the outputs."""
+    the input's mean, so a changed input is visible in the outputs. symbolic_outputs: name every output dimension
+    instead of giving its size, as rfdetr's own dynamic-batch export does."""
     rng = np.random.default_rng(seed)
     h, w = size
     out_shapes = {"dets": [batch, queries, 4], "labels": [batch, queries, classes]}
@@ -57,6 +58,11 @@ def make_detr_onnx(path: Path, size: tuple[int, int] = (32, 32), queries: int = 
                               outputs, init)
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", OPSET)])
     model.ir_version = 8
+    if symbolic_outputs:
+        for out in model.graph.output:
+            for i, dim in enumerate(out.type.tensor_type.shape.dim):
+                if i > 0:
+                    dim.dim_param = f"Concat{out.name}_dim_{i}"
     onnx.checker.check_model(model)
     onnx.save(model, str(path))
     return path
@@ -79,14 +85,23 @@ def detr_onnx(tmp_path):
     return make_detr_onnx(tmp_path / "fake.onnx")
 
 
-@pytest.fixture(scope="session")
-def parser_harness(tmp_path_factory) -> Path:
-    """The real nvinfer parser source, compiled with a stand-in for DeepStream's header (tests/cpp)."""
+def _compile_parser(harness_dir: Path, out: Path) -> Path:
+    """The real nvinfer parser source with a stand-in for DeepStream's header, built with the shipped flags."""
     cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
     if cxx is None:
         pytest.skip("no C++ compiler")
-    out = tmp_path_factory.mktemp("harness") / "harness"
-    subprocess.run([cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'tests/cpp'}",
-                    str(ROOT / "rfdetr_deepstream/parser/nvdsparsebbox_rfdetr.cpp"),
-                    str(ROOT / "tests/cpp/harness.cpp"), "-o", str(out)], check=True)
+    subprocess.run([cxx, "-std=c++17", "-O3", "-fno-trapping-math", "-fno-math-errno", "-Wall", "-Wextra", "-Werror",
+                    f"-I{harness_dir}", str(ROOT / "rfdetr_deepstream/parser/nvdsparsebbox_rfdetr.cpp"),
+                    str(harness_dir / "harness.cpp"), "-o", str(out)], check=True)
     return out
+
+
+@pytest.fixture(scope="session")
+def parser_harness(tmp_path_factory) -> Path:
+    return _compile_parser(ROOT / "tests/cpp", tmp_path_factory.mktemp("harness") / "harness")
+
+
+@pytest.fixture(scope="session")
+def seg_harness(tmp_path_factory) -> Path:
+    """The same parser with the scripts' harness, which also runs the segmentation parser."""
+    return _compile_parser(ROOT / "scripts/parser_harness", tmp_path_factory.mktemp("seg_harness") / "harness")
